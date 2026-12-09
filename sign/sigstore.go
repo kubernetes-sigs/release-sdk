@@ -46,6 +46,8 @@ import (
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/sirupsen/logrus"
+
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 const (
@@ -555,11 +557,55 @@ func (c *cachingCertificateProvider) GetCertificate(
 	return cert, nil
 }
 
-// signBundle signs the data and uploads the signature to Rekor.
-func signBundle(kp sgsign.Keypair, bundleOpts *sgsign.BundleOptions, data []byte) (*protobundle.Bundle, error) {
-	b, err := sgsign.Bundle(&sgsign.PlainData{Data: data}, kp, *bundleOpts)
-	if err != nil {
-		return nil, fmt.Errorf("sign bundle: %w", err)
+// signBundleBackoff configures the wait between the attempts to sign a
+// bundle. The number of attempts comes from the options.
+var signBundleBackoff = wait.Backoff{
+	Duration: time.Second,
+	Factor:   2,
+	Jitter:   0.1,
+}
+
+// signBundle signs the data and uploads the signature to Rekor. A failed
+// attempt is repeated up to retries times while the context is not done,
+// since a timeout of Fulcio or Rekor would otherwise fail the whole signing
+// run.
+//
+// Every attempt signs the data again, when Rekor stored the entry of a failed
+// attempt, its signature is unused and the entry stays in the log, which is
+// harmless.
+func signBundle(
+	ctx context.Context, kp sgsign.Keypair, bundleOpts *sgsign.BundleOptions, data []byte, retries uint,
+) (*protobundle.Bundle, error) {
+	backoff := signBundleBackoff
+	backoff.Steps = int(retries) + 1 //nolint:gosec
+
+	var (
+		b       *protobundle.Bundle
+		lastErr error
+		attempt int
+	)
+
+	waitErr := wait.ExponentialBackoffWithContext(ctx, backoff, func(context.Context) (bool, error) {
+		attempt++
+
+		b, lastErr = sgsign.Bundle(&sgsign.PlainData{Data: data}, kp, *bundleOpts)
+		if lastErr == nil {
+			return true, nil
+		}
+
+		if attempt < backoff.Steps {
+			logrus.Warnf("Signing bundle failed, retrying (attempt %d of %d): %v", attempt, backoff.Steps, lastErr)
+		}
+
+		return false, nil
+	})
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("sign bundle: %w", lastErr)
+	}
+
+	if waitErr != nil {
+		return nil, fmt.Errorf("sign bundle: %w", waitErr)
 	}
 
 	return b, nil
