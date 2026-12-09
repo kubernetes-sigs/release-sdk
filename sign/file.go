@@ -73,14 +73,14 @@ func (d *defaultImpl) signFile(ctx context.Context, opts *Options, identityToken
 	// Sign the digest if possible, which avoids reading the whole file
 	// into memory.
 	if prehashedKp, ok := kp.prehashed(digest); ok {
-		b, err = signBundle(prehashedKp, bundleOpts, digest)
+		b, err = signBundle(ctx, prehashedKp, bundleOpts, digest, opts.MaxRetries)
 	} else {
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			return fmt.Errorf("read file: %w", readErr)
 		}
 
-		b, err = signBundle(kp, bundleOpts, data)
+		b, err = signBundle(ctx, kp, bundleOpts, data, opts.MaxRetries)
 	}
 
 	if err != nil {

@@ -238,7 +238,7 @@ func (d *defaultImpl) signImage(ctx context.Context, opts *Options, identityToke
 	}
 
 	for i, digest := range digests {
-		sig, certPEM, err := signDigest(opts, kp, bundleOpts, digest, annotations, ropts)
+		sig, certPEM, err := signDigest(ctx, opts, kp, bundleOpts, digest, annotations, ropts)
 		if err != nil {
 			return fmt.Errorf("sign %s: %w", digest, err)
 		}
@@ -279,6 +279,7 @@ func writeImageOutputs(opts *Options, sig string, certPEM []byte) error {
 // keyless signing. Key based signatures are not added again if the same
 // payload has already been signed with that key.
 func signDigest(
+	ctx context.Context,
 	opts *Options,
 	kp sgsign.Keypair,
 	bundleOpts *sgsign.BundleOptions,
@@ -313,7 +314,7 @@ func signDigest(
 		}
 	}
 
-	b, err := signBundle(kp, bundleOpts, payloadBytes)
+	b, err := signBundle(ctx, kp, bundleOpts, payloadBytes, opts.MaxRetries)
 	if err != nil {
 		return "", nil, err
 	}

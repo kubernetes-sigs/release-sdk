@@ -18,6 +18,7 @@ package sign
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -48,6 +49,7 @@ import (
 	protorekor "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
 	prototrustroot "github.com/sigstore/protobuf-specs/gen/pb-go/trustroot/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
+	sgsign "github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
 	"github.com/sigstore/sigstore-go/pkg/tlog"
 	"github.com/sigstore/sigstore-go/pkg/tuf"
@@ -713,4 +715,76 @@ func TestVerifySignedBundle(t *testing.T) {
 		d.verifySignedBundle(&Options{PrivateKeyPath: "cosign.key"}, signed(time.Now()), digest[:]),
 		"verifying a key based signature needs the public key",
 	)
+}
+
+// flakyTransparency is a transparency log that fails a number of times
+// before it accepts a bundle.
+type flakyTransparency struct {
+	failures int
+	calls    int
+}
+
+func (f *flakyTransparency) GetTransparencyLogEntry(context.Context, []byte, *protobundle.Bundle) error {
+	f.calls++
+	if f.calls <= f.failures {
+		return errors.New("failed to fetch conflicting entry: context deadline exceeded")
+	}
+
+	return nil
+}
+
+func TestSignBundleRetries(t *testing.T) {
+	backoff := signBundleBackoff
+	signBundleBackoff.Duration = time.Millisecond
+
+	t.Cleanup(func() { signBundleBackoff = backoff })
+
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	kp, err := newKeypair(privateKey)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name      string
+		failures  int
+		retries   uint
+		cancel    bool
+		wantCalls int
+		wantErr   string
+	}{
+		{name: "first attempt succeeds", retries: 3, wantCalls: 1},
+		{name: "transient failures are retried", failures: 2, retries: 3, wantCalls: 3},
+		{name: "retries exhausted", failures: 5, retries: 3, wantCalls: 4, wantErr: "failed to fetch conflicting entry"},
+		{name: "no retries", failures: 1, wantCalls: 1, wantErr: "failed to fetch conflicting entry"},
+		{name: "context done", failures: 5, retries: 3, cancel: true, wantCalls: 0, wantErr: "context canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			if tc.cancel {
+				cancel()
+			}
+
+			rekor := &flakyTransparency{failures: tc.failures}
+
+			b, err := signBundle(ctx, kp, &sgsign.BundleOptions{
+				Context:          ctx,
+				TransparencyLogs: []sgsign.Transparency{rekor},
+			}, []byte("data"), tc.retries)
+
+			require.Equal(t, tc.wantCalls, rekor.calls)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, b)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotEmpty(t, b.GetMessageSignature().GetSignature())
+		})
+	}
 }
